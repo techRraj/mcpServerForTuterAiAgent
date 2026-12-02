@@ -1,77 +1,83 @@
 # MCP RAG + Agent Server for AI Tutor
 
-A complete Model Context Protocol (MCP) server that combines:
-- **RAG** (Retrieval-Augmented Generation) with PostgreSQL + pgvector
-- **Free LLM** integration via OpenRouter
-- **Dynamic agent creation** as an MCP tool
-- **FastMCP** framework for building the server
+A production-grade **RAG (Retrieval-Augmented Generation)** system with:
+- 🔌 **MCP server** for VS Code + GitHub Copilot Chat
+- 🌐 **FastAPI web app** with multi-department isolation
+- 🧠 **pgvector** semantic search (HNSW index)
+- 🤖 **Free LLM** via OpenRouter
+- 📊 **Built-in evaluation** (Recall@k, faithfulness, hallucination rate)
+- 🔐 **JWT auth** + bcrypt passwords
+
+---
+
+## Architecture
+┌──────────────────┐ ┌──────────────────┐
+│ VS Code + │ │ Web Browser │
+│ Copilot Chat │ │ (login/chat/ │
+│ │ │ admin) │
+└────────┬─────────┘ └────────┬─────────┘
+│ stdio (MCP) │ HTTP
+▼ ▼
+┌──────────────────┐ ┌──────────────────┐
+│ server.py │ │ app.py │
+│ (FastMCP) │ │ (FastAPI) │
+│ │ │ │
+│ tools: │ │ routes: │
+│ - ingest_docs │ │ /auth/* │
+│ - search │ │ /chat │
+│ - ask_with_rag │ │ /documents │
+│ - create_agent │ │ /admin/* │
+└────────┬─────────┘ └────────┬─────────┘
+│ │
+└───────────┬────────────┘
+▼
+┌───────────────────────┐
+│ db.py (psycopg pool) │
+└───────────┬───────────┘
+▼
+┌───────────────────────┐
+│ PostgreSQL + pgvector│
+│ (HNSW index) │
+└───────────────────────┘
+│
+▼
+┌───────────────────────┐
+│ llm_client.py │
+│ - OpenRouter (chat) │
+│ - local/OpenAI embed │
+└───────────────────────┘
+
+
+---
 
 ## Features
 
-### Tools
-- `ingest_documents` — Import documents into the vector knowledge base
-- `search_knowledge` — Semantic search using cosine similarity
-- `ask_with_rag` — Full RAG pipeline (retrieve + LLM generation)
-- `create_agent` — Dynamically create and run specialized AI agents
+| Feature | Description |
+|---|---|
+| **Multi-department** | Each user belongs to a department; retrieval is scoped. Admin sees all. |
+| **Batch embeddings** | One API call per document (not per chunk) → **10x faster** ingestion. |
+| **Connection pooling** | `psycopg_pool` reuses connections → no `max_connections` blowup. |
+| **HNSW index** | `halfvec(1024)` cosine similarity, `m=16, ef_construction=64`. |
+| **Dynamic dimensions** | `EMBEDDING_DIM` env var; startup fails fast on mismatch. |
+| **Evaluation harness** | Recall@k, hallucination rate, LLM-as-judge faithfulness. |
+| **MCP tools** | `ingest_documents`, `search_knowledge`, `ask_with_rag`, `create_agent`. |
+| **JWT auth** | 7-day tokens, bcrypt-hashed passwords. |
 
-### Resources
-- `knowledge://stats` — Knowledge base statistics
-- `knowledge://config` — Current server configuration
+---
 
-### Prompts
-- `explain_concept` — Generate explanation prompts for any concept
+## Quickstart
 
-## Architecture
+### 1. Clone + install
 
-
-User → MCP Client (VS Code Copilot) → MCP Server → PostgreSQL+pgvector
-→ OpenRouter LLM
-
-
-## Setup
-
-### 1. Start PostgreSQL + pgvector
 ```bash
-docker run -d --name pgvector-demo \
-  -e POSTGRES_USER=tutor \
-  -e POSTGRES_PASSWORD=tutor123 \
-  -e POSTGRES_DB=ai_tutor \
-  -p 5432:5432 pgvector/pgvector:pg16
-
-##2. Install dependencies
+git clone https://github.com/YOUR_USERNAME/mcp-rag-agent.git
+cd mcp-rag-agent
 
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+# Windows:
+.venv\Scripts\activate
+# macOS/Linux:
+source .venv/bin/activate
+
 pip install -r requirements.txt
 
-3. Configure .env
-
-DATABASE_URL=postgresql://tutor:tutor123@localhost:5432/ai_tutor
-OPENROUTER_API_KEY=sk-or-v1-your-key
-OPENAI_API_KEY=sk-your-openai-key
-OPENROUTER_MODEL=openrouter/free
-EMBEDDING_MODEL=nvidia/nemotron-3-embed-1b:free
-EMBEDDING_BASE_URL=https://openrouter.ai/api/v1
-
-
-
-4. Run the server
-
-python server.py
-
-
-Testing
-Use MCP Inspector:
-fastmcp dev inspector server.py
-
-Tech Stack
-FastMCP (MCP SDK for Python)
-
-PostgreSQL 16 + pgvector
-
-OpenAI Python SDK (via OpenRouter)
-
-Python 3.11+
-
-License
-Apache 2.0

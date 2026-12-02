@@ -1,0 +1,77 @@
+[
+  {
+    "question": "What is the company's leave policy?",
+    "expected_source": "HR Policy",
+    "expected_keywords": ["leave", "annual", "sick"]
+  },
+  {
+    "question": "How many annual leave days do employees get?",
+    "expected_source": "HR Policy",
+    "expected_keywords": ["annual", "days"]
+  },
+  {
+    "question": "What is the work from home policy?",
+    "expected_source": "HR Policy",
+    "expected_keywords": ["remote", "home", "work"]
+  },
+  {
+    "question": "How do I request a reimbursement?",
+    "expected_source": "Finance Policy",
+    "expected_keywords": ["reimbursement", "receipt", "submit"]
+  },
+  {
+    "question": "What is the API authentication method?",
+    "expected_source": "Engineering Docs",
+    "expected_keywords": ["JWT", "Bearer", "token"]
+  },
+  {
+    "question": "What database does the system use?",
+    "expected_source": "Engineering Docs",
+    "expected_keywords": ["PostgreSQL", "pgvector"]
+  },
+  {
+    "question": "What is the refund policy for customers?",
+    "expected_source": "Sales FAQ",
+    "expected_keywords": ["refund", "days", "return"]
+  },
+  {
+    "question": "How do I contact support?",
+    "expected_source": "Sales FAQ",
+    "expected_keywords": ["support", "email", "contact"]
+  },
+  {
+    "question": "What are the symptoms of the flu?",
+    "expected_source": "Medical Reference",
+    "expected_keywords": ["fever", "cough", "fatigue"]
+  },
+  {
+    "question": "What is the treatment for a common cold?",
+    "expected_source": "Medical Reference",
+    "expected_keywords": ["rest", "hydration", "symptoms"]
+  },
+  {
+    "question": "What is the capital of France?",
+    "expected_source": "__NONE__",
+    "expected_keywords": []
+  },
+  {
+    "question": "Who won the 2022 World Cup?",
+    "expected_source": "__NONE__",
+    "expected_keywords": []
+  },
+  {
+    "question": "How do I bake a chocolate cake?",
+    "expected_source": "__NONE__",
+    "expected_keywords": []
+  },
+  {
+    "question": "What is the meaning of life?",
+    "expected_source": "__NONE__",
+    "expected_keywords": []
+  },
+  {
+    "question": "How tall is Mount Everest?",
+    "expected_source": "__NONE__",
+    "expected_keywords": []
+  }
+]

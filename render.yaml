@@ -7,15 +7,19 @@ services:
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: DATABASE_URL
-        sync: false
+        sync: false          # ← set to Neon/Supabase (pgvector enabled)
       - key: OPENROUTER_API_KEY
         sync: false
       - key: OPENROUTER_MODEL
-        value: openrouter/free
+        value: meta-llama/llama-3.1-8b-instruct:free
+      - key: EMBEDDING_PROVIDER
+        value: openai
       - key: EMBEDDING_MODEL
-        value: nvidia/nemotron-3-embed-1b:free
-      - key: EMBEDDING_BASE_URL
-        value: https://openrouter.ai/api/v1
+        value: text-embedding-3-small
+      - key: EMBEDDING_DIM
+        value: "1536"
+      - key: OPENAI_API_KEY
+        sync: false
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: ADMIN_EMAIL

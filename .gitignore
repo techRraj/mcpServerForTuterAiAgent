@@ -5,4 +5,30 @@ __pycache__/
 *.pyo
 *.log
 .vscode/mcp.json
+.DS_Store# Secrets
+.env
+.vscode/mcp.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# OS
 .DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+*.swp
+
+# Evals output
+evals/results.json
+evals/report.html
+
+# Logs
+*.log

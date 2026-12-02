@@ -1,0 +1,36 @@
+
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: mcp-rag-db
+    environment:
+      POSTGRES_USER: tutor
+      POSTGRES_PASSWORD: tutor123
+      POSTGRES_DB: ai_tutor
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tutor -d ai_tutor"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    container_name: mcp-rag-app
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://tutor:tutor123@db:5432/ai_tutor
+    env_file:
+      - .env
+    ports:
+      - "5000:5000"
+    command: uvicorn app:app --host 0.0.0.0 --port 5000
+
+volumes:
+  pgdata:

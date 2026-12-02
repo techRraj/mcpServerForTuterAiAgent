@@ -1,7 +1,7 @@
 """FastAPI multi-department RAG web app."""
 import os
-from typing import Optional
 from contextlib import asynccontextmanager
+from typing import Optional
 
 from fastapi import FastAPI, Depends, HTTPException, Form
 from fastapi.responses import HTMLResponse
@@ -12,35 +12,38 @@ from pydantic import BaseModel
 from dotenv import load_dotenv
 
 from db import (
-    init_db, insert_document, insert_embedding,
+    init_db, close_pool,
+    insert_document, insert_embeddings_batch,
     search_similar, get_stats, chunk_text,
     create_user, get_user_by_email, list_all_users, delete_user,
-    list_documents, delete_document, save_message, get_history, create_session,
+    list_documents, delete_document,
+    save_message, get_history, create_session,
     list_departments, create_department, get_department_by_id,
 )
-from llm_client import get_embedding, rag_query
+from llm_client import get_embedding, get_embeddings, rag_query
 from auth import (
     hash_password, verify_password, create_access_token,
     get_current_user, require_admin,
 )
 
 load_dotenv()
-init_db()
 
 
-# ============================================================
-# Lifespan
-# ============================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    init_db()
     admin_email = os.getenv("ADMIN_EMAIL", "admin@example.com")
     admin_password = os.getenv("ADMIN_PASSWORD", "admin123")
     if not get_user_by_email(admin_email):
-        create_user(admin_email, hash_password(admin_password), role="admin", department_id=None)
+        create_user(
+            admin_email, hash_password(admin_password),
+            role="admin", department_id=None,
+        )
         print(f"[OK] Default admin created: {admin_email} / {admin_password}")
     else:
         print(f"[OK] Admin user already exists: {admin_email}")
     yield
+    close_pool()
     print("[INFO] Shutting down...")
 
 
@@ -49,9 +52,6 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 templates = Jinja2Templates(directory="templates")
 
 
-# ============================================================
-# Models
-# ============================================================
 class RegisterRequest(BaseModel):
     email: str
     password: str
@@ -73,9 +73,11 @@ class CreateDepartmentRequest(BaseModel):
     description: str = ""
 
 
-# ============================================================
-# Pages — using NEW Starlette 1.7 TemplateResponse API
-# ============================================================
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     return templates.TemplateResponse(request, "login.html")
@@ -91,9 +93,6 @@ async def admin_page(request: Request):
     return templates.TemplateResponse(request, "admin.html")
 
 
-# ============================================================
-# Auth
-# ============================================================
 @app.post("/auth/register")
 async def register(req: RegisterRequest):
     if get_user_by_email(req.email):
@@ -102,7 +101,7 @@ async def register(req: RegisterRequest):
         raise HTTPException(400, "Invalid department")
     uid = create_user(
         req.email, hash_password(req.password),
-        role="user", department_id=req.department_id
+        role="user", department_id=req.department_id,
     )
     token = create_access_token({"sub": req.email})
     return {"access_token": token, "token_type": "bearer", "user_id": uid}
@@ -128,34 +127,27 @@ async def me(user: dict = Depends(get_current_user)):
     }
 
 
-# ============================================================
-# Departments (public — for register page)
-# ============================================================
 @app.get("/departments")
 async def departments():
     return {"departments": list_departments()}
 
 
-# ============================================================
-# Chat
-# ============================================================
 @app.post("/chat")
 async def chat(req: ChatRequest, user: dict = Depends(get_current_user)):
     sid = create_session(req.session_id)
     save_message(sid, "user", req.question)
 
-    if user["role"] == "admin":
-        dept_filter = None
-    else:
-        dept_filter = user["department_id"]
-
+    dept_filter = None if user["role"] == "admin" else user["department_id"]
     docs = search_similar(
         get_embedding(req.question), top_k=5, department_id=dept_filter
     )
 
     if not docs:
         dept_name = user["department_name"] or "your department"
-        answer = f"No relevant information found in the {dept_name} knowledge base. Please contact your admin to upload documents."
+        answer = (
+            f"No relevant information found in the {dept_name} knowledge base. "
+            f"Please contact your admin to upload documents."
+        )
         sources = []
     else:
         answer = rag_query(req.question, docs)
@@ -173,11 +165,11 @@ async def history(session_id: str, user: dict = Depends(get_current_user)):
     return {"messages": get_history(session_id)}
 
 
-# ============================================================
-# Documents
-# ============================================================
 @app.get("/documents")
-async def documents(department_id: int = None, user: dict = Depends(get_current_user)):
+async def documents(
+    department_id: Optional[int] = None,
+    user: dict = Depends(get_current_user),
+):
     if user["role"] != "admin":
         department_id = user["department_id"]
     return {"documents": list_documents(department_id=department_id)}
@@ -192,22 +184,43 @@ async def upload_document(
 ):
     if user["role"] != "admin":
         raise HTTPException(403, "Admin only")
-
     if not get_department_by_id(department_id):
         raise HTTPException(400, "Invalid department")
 
     chunks = chunk_text(content)
-    imported = 0
-    for i, chunk in enumerate(chunks):
-        doc_id = insert_document(
-            chunk, source,
-            {"chunk_index": i, "total_chunks": len(chunks)},
-            department_id=department_id
-        )
-        insert_embedding(doc_id, get_embedding(chunk))
-        imported += 1
+    if not chunks:
+        return {"imported": 0, "total_chunks": 0, "errors": ["empty content"]}
 
-    return {"imported": imported, "total_chunks": len(chunks)}
+    # Batch embedding — 1 API/model call for all chunks
+    try:
+        embeddings = get_embeddings(chunks)
+    except Exception as e:
+        raise HTTPException(500, f"Embedding failed: {e}")
+
+    # Insert documents then batch-insert embeddings
+    pairs: list[tuple[int, list[float]]] = []
+    errors: list[str] = []
+    for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
+        try:
+            doc_id = insert_document(
+                chunk, source,
+                {"chunk_index": i, "total_chunks": len(chunks)},
+                department_id=department_id,
+            )
+            pairs.append((doc_id, emb))
+        except Exception as e:
+            errors.append(f"chunk {i}: {e}")
+
+    try:
+        insert_embeddings_batch(pairs)
+    except Exception as e:
+        errors.append(f"batch insert: {e}")
+
+    return {
+        "imported": len(pairs),
+        "total_chunks": len(chunks),
+        "errors": errors,
+    }
 
 
 @app.delete("/documents/{doc_id}")
@@ -216,9 +229,6 @@ async def remove_document(doc_id: int, user: dict = Depends(require_admin)):
     return {"deleted": doc_id}
 
 
-# ============================================================
-# Admin
-# ============================================================
 @app.get("/admin/users")
 async def admin_users(user: dict = Depends(require_admin)):
     return {"users": list_all_users()}
@@ -238,8 +248,10 @@ async def admin_list_departments(user: dict = Depends(require_admin)):
 
 
 @app.post("/admin/departments")
-async def admin_create_department(req: CreateDepartmentRequest,
-                                  user: dict = Depends(require_admin)):
+async def admin_create_department(
+    req: CreateDepartmentRequest,
+    user: dict = Depends(require_admin),
+):
     dept_id = create_department(req.name, req.description)
     if not dept_id:
         raise HTTPException(400, "Department already exists")
@@ -247,13 +259,13 @@ async def admin_create_department(req: CreateDepartmentRequest,
 
 
 @app.get("/admin/stats")
-async def admin_stats(department_id: int = None, user: dict = Depends(require_admin)):
+async def admin_stats(
+    department_id: Optional[int] = None,
+    user: dict = Depends(require_admin),
+):
     return get_stats(department_id=department_id)
 
 
-# ============================================================
-# Entry
-# ============================================================
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 5000))

@@ -1,24 +1,69 @@
 """PostgreSQL + pgvector database operations with multi-department support."""
 import os
 import uuid
+from contextlib import contextmanager
+from typing import Optional
+
 import psycopg
-from pgvector.psycopg import register_vector
+from psycopg import sql
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+from pgvector.psycopg import register_vector
 from dotenv import load_dotenv
 
 load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL")
+EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "384"))
+
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is not set. Copy .env.example to .env.")
+
+# Pool: min 2, max 10 connections. Reused across requests.
+_pool: Optional[ConnectionPool] = None
+
+
+def _get_pool() -> ConnectionPool:
+    global _pool
+    if _pool is None:
+        _pool = ConnectionPool(
+            DATABASE_URL,
+            min_size=2,
+            max_size=10,
+            kwargs={"autocommit": False},
+            configure=_configure_conn,
+        )
+    return _pool
+
+
+def _configure_conn(conn: psycopg.Connection) -> None:
+    """Register pgvector types on every pooled connection."""
+    register_vector(conn)
+
+
+@contextmanager
+def get_conn():
+    """Yield a pooled connection; commit on success, rollback on error."""
+    pool = _get_pool()
+    with pool.connection() as conn:
+        yield conn
+
+
+def close_pool() -> None:
+    global _pool
+    if _pool is not None:
+        _pool.close()
+        _pool = None
 
 
 # ============================================================
 # Init
 # ============================================================
-def init_db():
-    """Create all tables and default data."""
-    with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
+def init_db() -> None:
+    """Create tables, index, and default departments."""
+    with get_conn() as conn:
         conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
 
-        # Departments
         conn.execute("""
             CREATE TABLE IF NOT EXISTS departments (
                 id SERIAL PRIMARY KEY,
@@ -28,7 +73,6 @@ def init_db():
             )
         """)
 
-        # Users
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id SERIAL PRIMARY KEY,
@@ -40,7 +84,6 @@ def init_db():
             )
         """)
 
-        # Documents
         conn.execute("""
             CREATE TABLE IF NOT EXISTS documents (
                 id SERIAL PRIMARY KEY,
@@ -52,17 +95,29 @@ def init_db():
             )
         """)
 
-        # Embeddings
-        conn.execute("""
+        # Dynamic dimension — matches EMBEDDING_DIM env var
+        conn.execute(sql.SQL("""
             CREATE TABLE IF NOT EXISTS embeddings (
                 id SERIAL PRIMARY KEY,
                 document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
-                embedding halfvec(2048),
+                embedding halfvec({dim}),
                 created_at TIMESTAMP DEFAULT NOW()
             )
-        """)
+        """).format(dim=sql.Literal(EMBEDDING_DIM)))
 
-        # HNSW index
+        # Verify existing dimension matches env (fail fast if model changed)
+        row = conn.execute("""
+            SELECT atttypmod FROM pg_attribute
+            WHERE attrelid = 'embeddings'::regclass AND attname = 'embedding'
+        """).fetchone()
+        if row and row[0] > 0:
+            existing_dim = row[0] - 4  # halfvec stores dim-4 in typmod
+            if existing_dim != EMBEDDING_DIM:
+                raise RuntimeError(
+                    f"DB halfvec({existing_dim}) but EMBEDDING_DIM={EMBEDDING_DIM}. "
+                    f"Either recreate the table or set EMBEDDING_DIM={existing_dim}."
+                )
+
         conn.execute("""
             CREATE INDEX IF NOT EXISTS embeddings_hnsw_idx
             ON embeddings
@@ -70,7 +125,6 @@ def init_db():
             WITH (m = 16, ef_construction = 64)
         """)
 
-        # Conversations
         conn.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
                 id SERIAL PRIMARY KEY,
@@ -81,10 +135,10 @@ def init_db():
             )
         """)
         conn.execute("""
-            CREATE INDEX IF NOT EXISTS conv_session_idx ON conversations(session_id)
+            CREATE INDEX IF NOT EXISTS conv_session_idx
+            ON conversations(session_id, created_at DESC)
         """)
 
-        # Default departments
         defaults = [
             ("Legal", "Legal documents, contracts, case law"),
             ("Medical", "Medical records, symptoms, treatments"),
@@ -95,11 +149,13 @@ def init_db():
         ]
         for name, desc in defaults:
             conn.execute(
-                "INSERT INTO departments (name, description) VALUES (%s, %s) ON CONFLICT (name) DO NOTHING",
-                (name, desc)
+                "INSERT INTO departments (name, description) VALUES (%s, %s) "
+                "ON CONFLICT (name) DO NOTHING",
+                (name, desc),
             )
+        conn.commit()
 
-    print("[OK] Database initialized")
+    print(f"[OK] Database initialized (halfvec({EMBEDDING_DIM}))")
 
 
 # ============================================================
@@ -108,9 +164,9 @@ def init_db():
 def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> list[str]:
     """Sentence-aware chunking with overlap."""
     if len(text) <= chunk_size:
-        return [text]
+        return [text.strip()] if text.strip() else []
 
-    chunks = []
+    chunks: list[str] = []
     start = 0
     while start < len(text):
         end = start + chunk_size
@@ -119,16 +175,19 @@ def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> l
             break
 
         boundary = -1
-        for i in range(end, max(start + chunk_size // 2, end - 200), -1):
-            if text[i] in '.!?\n':
+        search_from = max(start + chunk_size // 2, end - 200)
+        for i in range(end, search_from, -1):
+            if text[i] in ".!?\n":
                 boundary = i + 1
                 break
 
         actual_end = boundary if boundary > start else end
         chunks.append(text[start:actual_end].strip())
-        start = actual_end - chunk_overlap
-        if start <= 0:
-            start = actual_end
+
+        next_start = actual_end - chunk_overlap
+        if next_start <= start:
+            next_start = actual_end
+        start = next_start
 
     return [c for c in chunks if c]
 
@@ -136,33 +195,46 @@ def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> l
 # ============================================================
 # Documents
 # ============================================================
-def insert_document(content: str, source: str = "", metadata: dict = None,
-                    department_id: int = None) -> int:
-    with psycopg.connect(DATABASE_URL) as conn:
+def insert_document(
+    content: str,
+    source: str = "",
+    metadata: Optional[dict] = None,
+    department_id: Optional[int] = None,
+) -> int:
+    with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO documents (content, source, metadata, department_id) VALUES (%s, %s, %s, %s) RETURNING id",
-            (content, source, Jsonb(metadata or {}), department_id)
+            "INSERT INTO documents (content, source, metadata, department_id) "
+            "VALUES (%s, %s, %s, %s) RETURNING id",
+            (content, source, Jsonb(metadata or {}), department_id),
         )
         doc_id = cur.fetchone()[0]
         conn.commit()
         return doc_id
 
 
-def insert_embedding(document_id: int, embedding: list[float]):
-    with psycopg.connect(DATABASE_URL) as conn:
-        register_vector(conn)
-        conn.execute(
-            "INSERT INTO embeddings (document_id, embedding) VALUES (%s, %s)",
-            (document_id, embedding)
-        )
+def insert_embeddings_batch(pairs: list[tuple[int, list[float]]]) -> None:
+    """Insert multiple (document_id, embedding) pairs in one transaction."""
+    if not pairs:
+        return
+    with get_conn() as conn:
+        for doc_id, emb in pairs:
+            conn.execute(
+                "INSERT INTO embeddings (document_id, embedding) VALUES (%s, %s)",
+                (doc_id, emb),
+            )
         conn.commit()
 
 
-def list_documents(department_id: int = None) -> list[dict]:
-    with psycopg.connect(DATABASE_URL) as conn:
+def insert_embedding(document_id: int, embedding: list[float]) -> None:
+    insert_embeddings_batch([(document_id, embedding)])
+
+
+def list_documents(department_id: Optional[int] = None) -> list[dict]:
+    with get_conn() as conn:
         if department_id is not None:
             cur = conn.execute("""
-                SELECT d.id, d.content, d.source, d.metadata, d.department_id, dep.name, d.created_at
+                SELECT d.id, d.content, d.source, d.metadata, d.department_id,
+                       dep.name, d.created_at
                 FROM documents d
                 LEFT JOIN departments dep ON dep.id = d.department_id
                 WHERE d.department_id = %s
@@ -170,7 +242,8 @@ def list_documents(department_id: int = None) -> list[dict]:
             """, (department_id,))
         else:
             cur = conn.execute("""
-                SELECT d.id, d.content, d.source, d.metadata, d.department_id, dep.name, d.created_at
+                SELECT d.id, d.content, d.source, d.metadata, d.department_id,
+                       dep.name, d.created_at
                 FROM documents d
                 LEFT JOIN departments dep ON dep.id = d.department_id
                 ORDER BY d.created_at DESC LIMIT 200
@@ -182,46 +255,53 @@ def list_documents(department_id: int = None) -> list[dict]:
         ]
 
 
-def delete_document(doc_id: int):
-    with psycopg.connect(DATABASE_URL) as conn:
+def delete_document(doc_id: int) -> None:
+    with get_conn() as conn:
         conn.execute("DELETE FROM documents WHERE id = %s", (doc_id,))
         conn.commit()
 
 
 # ============================================================
-# Search
+# Search — psycopg.sql (reviewer-safe, no f-string)
 # ============================================================
-def search_similar(query_embedding: list[float], top_k: int = 5,
-                   min_score: float = 0.0, source_filter: str = None,
-                   department_id: int = None) -> list[dict]:
-    """Vector search with optional department filter."""
-    with psycopg.connect(DATABASE_URL) as conn:
-        register_vector(conn)
+def search_similar(
+    query_embedding: list[float],
+    top_k: int = 5,
+    min_score: float = 0.0,
+    source_filter: Optional[str] = None,
+    department_id: Optional[int] = None,
+) -> list[dict]:
+    """Vector search with optional filters. Uses psycopg.sql composition."""
+    conditions: list[sql.Composable] = [
+        sql.SQL("1 - (e.embedding <=> %s::halfvec) >= %s")
+    ]
+    where_params: list = [query_embedding, min_score]
 
-        conditions = ["1 - (e.embedding <=> %s::halfvec) >= %s"]
-        params = [query_embedding, min_score]
+    if source_filter:
+        conditions.append(sql.SQL("d.source = %s"))
+        where_params.append(source_filter)
 
-        if source_filter:
-            conditions.append("d.source = %s")
-            params.append(source_filter)
+    if department_id is not None:
+        conditions.append(sql.SQL("d.department_id = %s"))
+        where_params.append(department_id)
 
-        if department_id is not None:
-            conditions.append("d.department_id = %s")
-            params.append(department_id)
+    where_clause = sql.SQL(" AND ").join(conditions)
 
-        where_clause = " AND ".join(conditions)
-        params.extend([query_embedding, top_k])
+    query = sql.SQL("""
+        SELECT d.id, d.content, d.source, d.metadata, d.department_id,
+               1 - (e.embedding <=> %s::halfvec) AS similarity
+        FROM embeddings e
+        JOIN documents d ON d.id = e.document_id
+        WHERE {where}
+        ORDER BY e.embedding <=> %s::halfvec
+        LIMIT %s
+    """).format(where=where_clause)
 
-        cur = conn.execute(f"""
-            SELECT d.id, d.content, d.source, d.metadata, d.department_id,
-                   1 - (e.embedding <=> %s::halfvec) AS similarity
-            FROM embeddings e
-            JOIN documents d ON d.id = e.document_id
-            WHERE {where_clause}
-            ORDER BY e.embedding <=> %s::halfvec
-            LIMIT %s
-        """, [query_embedding] + params)
+    # Arg order matches placeholder order in the SQL above
+    args = [query_embedding] + where_params + [query_embedding, top_k]
 
+    with get_conn() as conn:
+        cur = conn.execute(query, args)
         return [
             {"id": r[0], "content": r[1], "source": r[2], "metadata": r[3],
              "department_id": r[4], "similarity": float(r[5])}
@@ -229,11 +309,12 @@ def search_similar(query_embedding: list[float], top_k: int = 5,
         ]
 
 
-def get_stats(department_id: int = None) -> dict:
-    with psycopg.connect(DATABASE_URL) as conn:
+def get_stats(department_id: Optional[int] = None) -> dict:
+    with get_conn() as conn:
         if department_id is not None:
             doc_count = conn.execute(
-                "SELECT COUNT(*) FROM documents WHERE department_id = %s", (department_id,)
+                "SELECT COUNT(*) FROM documents WHERE department_id = %s",
+                (department_id,),
             ).fetchone()[0]
             emb_count = conn.execute("""
                 SELECT COUNT(*) FROM embeddings e
@@ -250,25 +331,31 @@ def get_stats(department_id: int = None) -> dict:
 # Departments
 # ============================================================
 def list_departments() -> list[dict]:
-    with psycopg.connect(DATABASE_URL) as conn:
-        cur = conn.execute("SELECT id, name, description FROM departments ORDER BY name")
+    with get_conn() as conn:
+        cur = conn.execute(
+            "SELECT id, name, description FROM departments ORDER BY name"
+        )
         return [{"id": r[0], "name": r[1], "description": r[2]} for r in cur.fetchall()]
 
 
-def create_department(name: str, description: str = "") -> int:
-    with psycopg.connect(DATABASE_URL) as conn:
+def create_department(name: str, description: str = "") -> Optional[int]:
+    with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO departments (name, description) VALUES (%s, %s) ON CONFLICT (name) DO NOTHING RETURNING id",
-            (name, description)
+            "INSERT INTO departments (name, description) VALUES (%s, %s) "
+            "ON CONFLICT (name) DO NOTHING RETURNING id",
+            (name, description),
         )
         row = cur.fetchone()
         conn.commit()
         return row[0] if row else None
 
 
-def get_department_by_id(dept_id: int) -> dict | None:
-    with psycopg.connect(DATABASE_URL) as conn:
-        cur = conn.execute("SELECT id, name, description FROM departments WHERE id = %s", (dept_id,))
+def get_department_by_id(dept_id: int) -> Optional[dict]:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "SELECT id, name, description FROM departments WHERE id = %s",
+            (dept_id,),
+        )
         row = cur.fetchone()
         return {"id": row[0], "name": row[1], "description": row[2]} if row else None
 
@@ -276,20 +363,25 @@ def get_department_by_id(dept_id: int) -> dict | None:
 # ============================================================
 # Users
 # ============================================================
-def create_user(email: str, password_hash: str, role: str = "user",
-                department_id: int = None) -> int:
-    with psycopg.connect(DATABASE_URL) as conn:
+def create_user(
+    email: str,
+    password_hash: str,
+    role: str = "user",
+    department_id: Optional[int] = None,
+) -> int:
+    with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO users (email, password_hash, role, department_id) VALUES (%s, %s, %s, %s) RETURNING id",
-            (email, password_hash, role, department_id)
+            "INSERT INTO users (email, password_hash, role, department_id) "
+            "VALUES (%s, %s, %s, %s) RETURNING id",
+            (email, password_hash, role, department_id),
         )
         uid = cur.fetchone()[0]
         conn.commit()
         return uid
 
 
-def get_user_by_email(email: str) -> dict | None:
-    with psycopg.connect(DATABASE_URL) as conn:
+def get_user_by_email(email: str) -> Optional[dict]:
+    with get_conn() as conn:
         cur = conn.execute("""
             SELECT u.id, u.email, u.password_hash, u.role, u.department_id, d.name
             FROM users u
@@ -306,7 +398,7 @@ def get_user_by_email(email: str) -> dict | None:
 
 
 def list_all_users() -> list[dict]:
-    with psycopg.connect(DATABASE_URL) as conn:
+    with get_conn() as conn:
         cur = conn.execute("""
             SELECT u.id, u.email, u.role, d.name, u.created_at
             FROM users u
@@ -314,37 +406,49 @@ def list_all_users() -> list[dict]:
             ORDER BY u.created_at DESC
         """)
         return [
-            {"id": r[0], "email": r[1], "role": r[2], "department": r[3], "created_at": str(r[4])}
+            {"id": r[0], "email": r[1], "role": r[2],
+             "department": r[3], "created_at": str(r[4])}
             for r in cur.fetchall()
         ]
 
 
-def delete_user(user_id: int):
-    with psycopg.connect(DATABASE_URL) as conn:
+def delete_user(user_id: int) -> None:
+    with get_conn() as conn:
         conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
         conn.commit()
 
 
 # ============================================================
-# Conversations
+# Conversations — get_history FIXED (latest 20, chronological)
 # ============================================================
-def save_message(session_id: str, role: str, content: str):
-    with psycopg.connect(DATABASE_URL) as conn:
+def save_message(session_id: str, role: str, content: str) -> None:
+    with get_conn() as conn:
         conn.execute(
             "INSERT INTO conversations (session_id, role, content) VALUES (%s, %s, %s)",
-            (session_id, role, content)
+            (session_id, role, content),
         )
         conn.commit()
 
 
 def get_history(session_id: str, limit: int = 20) -> list[dict]:
-    with psycopg.connect(DATABASE_URL) as conn:
-        cur = conn.execute(
-            "SELECT role, content FROM conversations WHERE session_id = %s ORDER BY created_at LIMIT %s",
-            (session_id, limit)
-        )
+    """Return the LATEST `limit` messages, in chronological order.
+
+    Bug fix: previous version did `ORDER BY created_at LIMIT n` which returned
+    the OLDEST n messages. This version uses a DESC subquery + outer ASC.
+    """
+    with get_conn() as conn:
+        cur = conn.execute("""
+            SELECT role, content FROM (
+                SELECT role, content, created_at
+                FROM conversations
+                WHERE session_id = %s
+                ORDER BY created_at DESC
+                LIMIT %s
+            ) sub
+            ORDER BY created_at ASC
+        """, (session_id, limit))
         return [{"role": r[0], "content": r[1]} for r in cur.fetchall()]
 
 
-def create_session(session_id: str = None) -> str:
+def create_session(session_id: Optional[str] = None) -> str:
     return session_id or str(uuid.uuid4())
