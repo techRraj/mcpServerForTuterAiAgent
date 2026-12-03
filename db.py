@@ -6,40 +6,38 @@ from typing import Optional
 
 import psycopg
 from psycopg import sql
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from pgvector.psycopg import register_vector
 from dotenv import load_dotenv
 
-load_dotenv()
+# override=True यह सुनिश्चित करेगा कि .env फाइल वाला URL सिस्टम के पुराने URL को ओवरराइड कर दे
+load_dotenv(override=True) 
+
 DATABASE_URL = os.getenv("DATABASE_URL")
 EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "384"))
 
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is not set. Copy .env.example to .env.")
 
-# Pool: min 2, max 10 connections. Reused across requests.
 _pool: Optional[ConnectionPool] = None
-
 
 def _get_pool() -> ConnectionPool:
     global _pool
     if _pool is None:
         _pool = ConnectionPool(
             DATABASE_URL,
-            min_size=2,
+            min_size=1,
             max_size=10,
-            kwargs={"autocommit": False},
+            timeout=30.0,
+            kwargs={"connect_timeout": 30},
             configure=_configure_conn,
         )
     return _pool
 
-
 def _configure_conn(conn: psycopg.Connection) -> None:
     """Register pgvector types on every pooled connection."""
     register_vector(conn)
-
 
 @contextmanager
 def get_conn():
@@ -48,13 +46,11 @@ def get_conn():
     with pool.connection() as conn:
         yield conn
 
-
 def close_pool() -> None:
     global _pool
     if _pool is not None:
         _pool.close()
         _pool = None
-
 
 # ============================================================
 # Init
@@ -110,14 +106,22 @@ def init_db() -> None:
             SELECT atttypmod FROM pg_attribute
             WHERE attrelid = 'embeddings'::regclass AND attname = 'embedding'
         """).fetchone()
+        
         if row and row[0] > 0:
             existing_dim = row[0] - 4  # halfvec stores dim-4 in typmod
             if existing_dim != EMBEDDING_DIM:
-                raise RuntimeError(
-                    f"DB halfvec({existing_dim}) but EMBEDDING_DIM={EMBEDDING_DIM}. "
-                    f"Either recreate the table or set EMBEDDING_DIM={existing_dim}."
-                )
+                print(f"[WARN] DB halfvec({existing_dim}) != EMBEDDING_DIM({EMBEDDING_DIM}). Recreating table.")
+                conn.execute("DROP TABLE IF EXISTS embeddings CASCADE")
+                conn.execute(sql.SQL("""
+                    CREATE TABLE embeddings (
+                        id SERIAL PRIMARY KEY,
+                        document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
+                        embedding halfvec({dim}),
+                        created_at TIMESTAMP DEFAULT NOW()
+                    )
+                """).format(dim=sql.Literal(EMBEDDING_DIM)))
 
+        # HNSW index (only create if it doesn't exist)
         conn.execute("""
             CREATE INDEX IF NOT EXISTS embeddings_hnsw_idx
             ON embeddings
@@ -157,7 +161,6 @@ def init_db() -> None:
 
     print(f"[OK] Database initialized (halfvec({EMBEDDING_DIM}))")
 
-
 # ============================================================
 # Chunking
 # ============================================================
@@ -191,7 +194,6 @@ def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200) -> l
 
     return [c for c in chunks if c]
 
-
 # ============================================================
 # Documents
 # ============================================================
@@ -211,7 +213,6 @@ def insert_document(
         conn.commit()
         return doc_id
 
-
 def insert_embeddings_batch(pairs: list[tuple[int, list[float]]]) -> None:
     """Insert multiple (document_id, embedding) pairs in one transaction."""
     if not pairs:
@@ -224,10 +225,8 @@ def insert_embeddings_batch(pairs: list[tuple[int, list[float]]]) -> None:
             )
         conn.commit()
 
-
 def insert_embedding(document_id: int, embedding: list[float]) -> None:
     insert_embeddings_batch([(document_id, embedding)])
-
 
 def list_documents(department_id: Optional[int] = None) -> list[dict]:
     with get_conn() as conn:
@@ -254,12 +253,10 @@ def list_documents(department_id: Optional[int] = None) -> list[dict]:
             for r in cur.fetchall()
         ]
 
-
 def delete_document(doc_id: int) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM documents WHERE id = %s", (doc_id,))
         conn.commit()
-
 
 # ============================================================
 # Search — psycopg.sql (reviewer-safe, no f-string)
@@ -308,7 +305,6 @@ def search_similar(
             for r in cur.fetchall()
         ]
 
-
 def get_stats(department_id: Optional[int] = None) -> dict:
     with get_conn() as conn:
         if department_id is not None:
@@ -326,7 +322,6 @@ def get_stats(department_id: Optional[int] = None) -> dict:
             emb_count = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
         return {"document_count": doc_count, "embedding_count": emb_count}
 
-
 # ============================================================
 # Departments
 # ============================================================
@@ -336,7 +331,6 @@ def list_departments() -> list[dict]:
             "SELECT id, name, description FROM departments ORDER BY name"
         )
         return [{"id": r[0], "name": r[1], "description": r[2]} for r in cur.fetchall()]
-
 
 def create_department(name: str, description: str = "") -> Optional[int]:
     with get_conn() as conn:
@@ -349,7 +343,6 @@ def create_department(name: str, description: str = "") -> Optional[int]:
         conn.commit()
         return row[0] if row else None
 
-
 def get_department_by_id(dept_id: int) -> Optional[dict]:
     with get_conn() as conn:
         cur = conn.execute(
@@ -358,7 +351,6 @@ def get_department_by_id(dept_id: int) -> Optional[dict]:
         )
         row = cur.fetchone()
         return {"id": row[0], "name": row[1], "description": row[2]} if row else None
-
 
 # ============================================================
 # Users
@@ -379,7 +371,6 @@ def create_user(
         conn.commit()
         return uid
 
-
 def get_user_by_email(email: str) -> Optional[dict]:
     with get_conn() as conn:
         cur = conn.execute("""
@@ -396,7 +387,6 @@ def get_user_by_email(email: str) -> Optional[dict]:
             "role": row[3], "department_id": row[4], "department_name": row[5],
         }
 
-
 def list_all_users() -> list[dict]:
     with get_conn() as conn:
         cur = conn.execute("""
@@ -411,12 +401,10 @@ def list_all_users() -> list[dict]:
             for r in cur.fetchall()
         ]
 
-
 def delete_user(user_id: int) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
         conn.commit()
-
 
 # ============================================================
 # Conversations — get_history FIXED (latest 20, chronological)
@@ -429,13 +417,8 @@ def save_message(session_id: str, role: str, content: str) -> None:
         )
         conn.commit()
 
-
 def get_history(session_id: str, limit: int = 20) -> list[dict]:
-    """Return the LATEST `limit` messages, in chronological order.
-
-    Bug fix: previous version did `ORDER BY created_at LIMIT n` which returned
-    the OLDEST n messages. This version uses a DESC subquery + outer ASC.
-    """
+    """Return the LATEST `limit` messages, in chronological order."""
     with get_conn() as conn:
         cur = conn.execute("""
             SELECT role, content FROM (
@@ -448,7 +431,6 @@ def get_history(session_id: str, limit: int = 20) -> list[dict]:
             ORDER BY created_at ASC
         """, (session_id, limit))
         return [{"role": r[0], "content": r[1]} for r in cur.fetchall()]
-
 
 def create_session(session_id: Optional[str] = None) -> str:
     return session_id or str(uuid.uuid4())
