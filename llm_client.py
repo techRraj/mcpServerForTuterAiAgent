@@ -1,8 +1,9 @@
-"""LLM + embedding client with batching and provider switch."""
+"""LLM + embedding client with FastEmbed (lightweight) and OpenRouter chat."""
 import os
 from typing import Optional
 from openai import OpenAI
 from dotenv import load_dotenv
+from fastembed import TextEmbedding
 
 load_dotenv()
 
@@ -14,31 +15,26 @@ _chat_client = OpenAI(
 )
 CHAT_MODEL = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.1-8b-instruct:free")
 
-# ---- Embeddings ----
-EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "local").lower()
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-
+# ---- Embeddings (FastEmbed) ----
+# FastEmbed मॉडल (BAAI/bge-small-en-v1.5) 384 डायमेंशन का होता है
 _local_model = None
 
 def _get_local_model():
     global _local_model
     if _local_model is None:
-        # मॉडल सिर्फ पहली बार अपलोड करने पर लोड होगा
-        print(f"[INFO] Loading embedding model: {EMBEDDING_MODEL}")
-        from sentence_transformers import SentenceTransformer
-        _local_model = SentenceTransformer(EMBEDDING_MODEL)
-        print("[INFO] Embedding model loaded successfully.")
+        print("[INFO] Loading FastEmbed model...")
+        # 'BAAI/bge-small-en-v1.5' बहुत हल्का और तेज़ मॉडल है
+        _local_model = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+        print("[INFO] FastEmbed model loaded successfully.")
     return _local_model
 
 def get_embeddings(texts: list[str]) -> list[list[float]]:
     if not texts:
         return []
-    if EMBEDDING_PROVIDER == "local":
-        model = _get_local_model()
-        vectors = model.encode(texts, batch_size=32, show_progress_bar=False)
-        return [v.tolist() for v in vectors]
-    # (यहाँ openai वाला कोड रहेगा अगर आप कभी इस्तेमाल करें)
-    raise RuntimeError("Only local embeddings are configured.")
+    model = _get_local_model()
+    # FastEmbed जनरेटर रिटर्न करता है, हमें इसे लिस्ट में बदलना होगा
+    embeddings = list(model.embed(texts))
+    return [emb.tolist() for emb in embeddings]
 
 def get_embedding(text: str) -> list[float]:
     return get_embeddings([text])[0]
