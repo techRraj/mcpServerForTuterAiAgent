@@ -178,23 +178,37 @@ async function uploadDoc() {
   const content = document.getElementById('doc-content').value;
   const source = document.getElementById('doc-source').value || 'manual';
   const department_id = parseInt(document.getElementById('upload-department').value);
+  
   if (!content.trim()) return alert('Enter content');
+  
   const fd = new FormData();
   fd.append('content', content);
   fd.append('source', source);
   fd.append('department_id', department_id);
+
   try {
     const res = await fetch('/documents/upload', {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${token()}` },
       body: fd,
     });
+    
     if (!res.ok) throw new Error(await res.text());
+    
     const r = await res.json();
-    alert(`Uploaded ${r.imported} chunks${r.errors?.length ? ' (errors: ' + r.errors.length + ')' : ''}`);
+    
+    // बैकग्राउंड प्रोसेसिंग का मैसेज दिखाएं
+    alert("✅ Upload started!\n\nYour document is processing in the background. Please wait 30-60 seconds before asking questions about it.");
+    
     document.getElementById('doc-content').value = '';
-    await loadDocuments();
-    await loadStats();
+    document.getElementById('doc-source').value = '';
+    
+    // 30 सेकंड बाद डॉक्यूमेंट लिस्ट रिफ्रेश करें ताकि नया डॉक्यूमेंट दिखने लगे
+    setTimeout(async () => {
+      await loadDocuments();
+      await loadStats();
+    }, 30000);
+
   } catch (err) {
     alert('Upload failed: ' + err.message);
   }
