@@ -90,7 +90,7 @@ def faithfulness(dataset: list[dict]) -> dict:
     for row in dataset:
         if row["expected_source"] == "__NONE__":
             continue
-        docs = search_similar(get_embedding(row["question"]), top_k=TOP_K)
+        docs = search_similar(get_embedding(row["question"]), top_k=TOP_K ,min_score=0.35)
         if not docs:
             continue
         answer = rag_query(row["question"], docs)
@@ -104,7 +104,7 @@ def faithfulness(dataset: list[dict]) -> dict:
              "content": f"CONTEXT:\n{context}\n\nANSWER:\n{answer}\n\nScore:"},
         ]
         try:
-            raw = chat_completion(judge_prompt, temperature=0.0, max_tokens=10).strip()
+            raw = chat_completion(judge_prompt, temperature=0.0, max_tokens=128).strip()
             score = int(raw[0])
             score = max(1, min(5, score))
         except Exception:

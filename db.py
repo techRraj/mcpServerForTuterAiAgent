@@ -108,7 +108,8 @@ def init_db() -> None:
         """).fetchone()
         
         if row and row[0] > 0:
-            existing_dim = row[0] - 4  # halfvec stores dim-4 in typmod
+            # existing_dim = row[0] - 4  # halfvec stores dim-4 in typmod
+            existing_dim = row[0]  # pgvector stores dimension directly in atttypmod (no offset)
             if existing_dim != EMBEDDING_DIM:
                 print(f"[WARN] DB halfvec({existing_dim}) != EMBEDDING_DIM({EMBEDDING_DIM}). Recreating table.")
                 conn.execute("DROP TABLE IF EXISTS embeddings CASCADE")
