@@ -423,15 +423,16 @@ def get_history(session_id: str, limit: int = 20) -> list[dict]:
     with get_conn() as conn:
         cur = conn.execute("""
             SELECT role, content FROM (
-                SELECT role, content, created_at
+                SELECT role, content, created_at,id
                 FROM conversations
                 WHERE session_id = %s
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT %s
             ) sub
-            ORDER BY created_at ASC
+            ORDER BY created_at ASC, id ASC
         """, (session_id, limit))
         return [{"role": r[0], "content": r[1]} for r in cur.fetchall()]
+
 
 def create_session(session_id: Optional[str] = None) -> str:
     return session_id or str(uuid.uuid4())
