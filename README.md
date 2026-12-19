@@ -1,6 +1,8 @@
 <h1 align="center">🧠 Multi-Department MCP RAG Agent</h1>
-
+[![CI](https://github.com/techRraj/mcpServerForTuterAiAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/techRraj/mcpServerForTuterAiAgent/actions/workflows/ci.yml)
+[![RAG Eval](https://github.com/techRraj/mcpServerForTuterAiAgent/actions/workflows/eval.yml/badge.svg)](https://github.com/techRraj/mcpServerForTuterAiAgent/actions/workflows/eval.yml)
 <p align="center">
+  
   <b>A measured, multi-tenant Retrieval-Augmented Generation system exposed as a Model Context Protocol server.</b><br/>
   Upload documents · chat with grounded answers · query your knowledge base from inside VS Code Copilot.
 </p>
