@@ -31,12 +31,15 @@ def _get_pool() -> ConnectionPool:
             max_size=10,
             timeout=30.0,
             kwargs={"connect_timeout": 30},
-            configure=_configure_conn,
+            # configure=_configure_conn,
         )
     return _pool
 
 def _configure_conn(conn: psycopg.Connection) -> None:
-    """Register pgvector types on every pooled connection."""
+    """Register pgvector types on every pooled connection.
+    
+    Kept for explicit use; NOT wired into the pool so that pool creation
+    does not require the vector extension to already exist."""
     register_vector(conn)
 
 @contextmanager

@@ -32,8 +32,6 @@ jobs:
       EMBEDDING_DIM: "384"
       EMBEDDING_PROVIDER: local
       EMBEDDING_MODEL: BAAI/bge-small-en-v1.5
-      # Dummy values: these tests never call the LLM, but the client is
-      # constructed at import time and requires a non-empty key.
       LLM_BASE_URL: https://api.groq.com/openai/v1
       LLM_API_KEY: ci-dummy-key-not-used
       OPENROUTER_MODEL: openai/gpt-oss-20b
@@ -54,9 +52,19 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Enable pgvector extension (bootstrap)
+        run: |
+          python -c "
+          import psycopg
+          conn = psycopg.connect('postgresql://tutor:tutor123@localhost:5432/ai_tutor', autocommit=True)
+          conn.execute('CREATE EXTENSION IF NOT EXISTS vector')
+          conn.close()
+          print('pgvector extension enabled')
+          "
+
       - name: Lint (ruff)
         run: ruff check . --output-format=github
-        continue-on-error: true   # advisory at first; remove once clean
+        continue-on-error: true
 
       - name: Byte-compile all modules
         run: python -m compileall -q .
